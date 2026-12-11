@@ -167,6 +167,9 @@ self.addEventListener("fetch", (event) => {
     .canvas-wrap { position: relative; flex-shrink: 0; }
     .canvas { position: relative; transform-origin: top left; touch-action: manipulation; }
     .widget { position: absolute; }
+    .widget.widget-alert { border-radius: 12px; box-shadow: 0 0 0 2px #ef4444, 0 0 18px rgba(239,68,68,0.65); }
+    .widget.widget-active { border-radius: 12px; box-shadow: 0 0 0 2px #38bdf8, 0 0 16px rgba(56,189,248,0.55); }
+    .alert-banner { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 60; max-width: 90%; background: rgba(220,38,38,0.95); color: #fff; border: 1px solid rgba(254,202,202,0.5); border-radius: 10px; padding: 9px 14px; font-size: 13px; font-weight: 700; box-shadow: 0 10px 25px rgba(0,0,0,0.45); display: none; }
     .w-btn { width: 100%; height: 100%; border: none; border-radius: 10px; color: #fff; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 7px; cursor: pointer; box-shadow: 0 4px 12px rgba(0,0,0,0.3); user-select: none; touch-action: manipulation; }
     .w-btn:active, .w-btn.pressed { transform: scale(0.96); filter: brightness(1.12); }
     .w-card { width: 100%; height: 100%; background: rgba(30,41,59,0.92); border: 1px solid rgba(148,163,184,0.22); border-radius: 10px; padding: 8px 12px; display: flex; }
@@ -208,6 +211,7 @@ self.addEventListener("fetch", (event) => {
   </style>
 </head>
 <body>
+  <div class="alert-banner" id="alert-banner" role="alert"></div>
   <div class="app-shell">
     <header class="topbar">
       <div class="topbar-left">
@@ -305,7 +309,8 @@ self.addEventListener("fetch", (event) => {
             screen: project.screen,
             theme: project.theme,
             activeScreenId: project.activeScreenId || (project.screens[0] && project.screens[0].id),
-            screens: project.screens
+            screens: project.screens,
+            logicRules: Array.isArray(project.logicRules) ? project.logicRules : []
         }).replace(/<\//g, "<\\/");
         const swBlock = serviceWorkerPath
             ? `\n  if ("serviceWorker" in navigator) {\n    navigator.serviceWorker.register(${JSON.stringify(serviceWorkerPath)}).catch(() => {});\n  }\n`
@@ -339,6 +344,119 @@ ${swBlock}
   const elLogDrawer = document.getElementById("log-drawer");
   const elLogBody = document.getElementById("log-body");
   const elLogClear = document.getElementById("log-clear");
+  const elAlertBanner = document.getElementById("alert-banner");
+  let alertTimer = null;
+  const holdRuleTimers = new Map();
+
+  function showAlert(msg) {
+    if (elAlertBanner) {
+      elAlertBanner.textContent = String(msg || "Alert");
+      elAlertBanner.style.display = "block";
+      if (alertTimer) clearTimeout(alertTimer);
+      alertTimer = setTimeout(() => { elAlertBanner.style.display = "none"; alertTimer = null; }, 3500);
+    }
+    log("ALERT: " + msg, "err");
+  }
+
+  function interpRule(tpl, ctx) {
+    const v = ctx && ctx.value !== undefined && ctx.value !== null ? String(ctx.value) : "";
+    const k = ctx && ctx.key !== undefined && ctx.key !== null ? String(ctx.key) : "";
+    const m = ctx && ctx.message !== undefined && ctx.message !== null ? String(ctx.message) : v;
+    return String(tpl || "").replace(/<value>/gi, v).replace(/<key>/gi, k).replace(/<message>/gi, m);
+  }
+
+  function evalConds(conds, raw) {
+    if (!Array.isArray(conds) || !conds.length) return true;
+    return conds.every((c) => {
+      if (!c || !c.op) return true;
+      const a = Number(raw), b = Number(c.value);
+      const num = raw !== "" && raw !== null && raw !== undefined && c.value !== "" && c.value !== null && c.value !== undefined && !Number.isNaN(a) && !Number.isNaN(b);
+      if (c.op === ">") return num ? a > b : String(raw) > String(c.value);
+      if (c.op === "<") return num ? a < b : String(raw) < String(c.value);
+      if (c.op === ">=") return num ? a >= b : String(raw) >= String(c.value);
+      if (c.op === "<=") return num ? a <= b : String(raw) <= String(c.value);
+      if (c.op === "==") return num ? a === b : String(raw || "").trim().toLowerCase() === String(c.value || "").trim().toLowerCase();
+      if (c.op === "!=") return num ? a !== b : String(raw || "").trim().toLowerCase() !== String(c.value || "").trim().toLowerCase();
+      if (c.op === "contains") return String(raw || "").toLowerCase().includes(String(c.value || "").toLowerCase());
+      return true;
+    });
+  }
+
+  function runRuleActions(rule, ctx) {
+    let dirty = false;
+    const allW = PROJECT.screens.reduce((acc, s) => acc.concat(s.widgets || []), []);
+    (rule.actions || []).forEach((act) => {
+      if (!act || !act.type) return;
+      if (act.type === "ble_send") {
+        const p = interpRule(act.payload, ctx).trim();
+        if (p) sendCommand(p);
+      } else if (act.type === "show_alert") {
+        showAlert(interpRule(act.message || rule.name, ctx));
+      } else if (act.type === "widget_set" || act.type === "widget_toggle_style") {
+        const tw = allW.find((x) => x.id === act.widgetId);
+        if (!tw) return;
+        if (!tw.props) tw.props = {};
+        const pr = act.prop || "alert";
+        if (act.type === "widget_toggle_style") {
+          tw.props[pr] = !tw.props[pr];
+        } else {
+          const val = typeof act.value === "string" ? interpRule(act.value, ctx) : act.value;
+          if (pr === "label") tw.label = String(val);
+          else if (pr === "color") tw.color = String(val || tw.color);
+          else if (pr === "isOn" || pr === "state" || pr === "alert" || pr === "active") tw.props[pr] = (val === true || String(val).toLowerCase() === "true" || String(val) === "1" || String(val).toLowerCase() === "on");
+          else tw.props[pr] = val;
+        }
+        dirty = true;
+      }
+    });
+    if (dirty) renderWidgets();
+  }
+
+  function fireWidgetRules(widgetId, evName, value) {
+    (PROJECT.logicRules || []).forEach((r) => {
+      if (!r || r.enabled === false || !r.trigger || r.trigger.type !== "widget_event") return;
+      if (r.trigger.widgetId !== widgetId || r.trigger.event !== evName) return;
+      if (!evalConds(r.conditions, value)) return;
+      runRuleActions(r, { widgetId, event: evName, value });
+    });
+  }
+
+  function stopHoldRules(widgetId) {
+    const arr = holdRuleTimers.get(widgetId);
+    if (arr) arr.forEach((id) => clearInterval(id));
+    holdRuleTimers.delete(widgetId);
+  }
+
+  function startHoldRules(widgetId, value) {
+    stopHoldRules(widgetId);
+    const ids = [];
+    (PROJECT.logicRules || []).forEach((r) => {
+      if (!r || r.enabled === false || !r.trigger || r.trigger.type !== "widget_event") return;
+      if (r.trigger.widgetId !== widgetId || r.trigger.event !== "hold-repeat") return;
+      const ms = clamp(Number(r.trigger.intervalMs) || 300, 50, 5000);
+      ids.push(setInterval(() => { if (evalConds(r.conditions, value)) runRuleActions(r, { widgetId, event: "hold-repeat", value }); }, ms));
+    });
+    if (ids.length) holdRuleTimers.set(widgetId, ids);
+  }
+
+  function fireBleRules(line) {
+    const idx = line.indexOf(":");
+    const hasKey = idx > 0;
+    const key = hasKey ? line.slice(0, idx).trim() : "";
+    const val = hasKey ? line.slice(idx + 1).trim() : line;
+    (PROJECT.logicRules || []).forEach((r) => {
+      if (!r || r.enabled === false || !r.trigger) return;
+      if (r.trigger.type === "ble_key" && hasKey) {
+        if (!r.trigger.key || r.trigger.key.toLowerCase() !== key.toLowerCase()) return;
+        if (!evalConds(r.conditions, val)) return;
+        runRuleActions(r, { key, value: val, message: line });
+      } else if (r.trigger.type === "ble_message") {
+        if (r.trigger.message && !line.toLowerCase().includes(r.trigger.message.toLowerCase())) return;
+        if (!evalConds(r.conditions, line)) return;
+        runRuleActions(r, { key, value: val, message: line });
+      }
+    });
+  }
   const elModal = document.getElementById("connect-modal");
   const elWifiProto = document.getElementById("wifi-proto");
   const elWifiHost = document.getElementById("wifi-host");
@@ -410,7 +528,7 @@ ${swBlock}
 
     scr.widgets.forEach((w) => {
       const wrap = document.createElement("div");
-      wrap.className = "widget";
+      wrap.className = "widget" + (w.props && w.props.alert ? " widget-alert" : "") + (w.props && w.props.active ? " widget-active" : "");
       wrap.style.left = w.x + "px";
       wrap.style.top = w.y + "px";
       wrap.style.width = w.w + "px";
@@ -436,6 +554,8 @@ ${swBlock}
         if (!down) return;
         down = false;
         b.classList.remove("pressed");
+        stopHoldRules(w.id);
+        fireWidgetRules(w.id, "release", 0);
         if (p.onReleaseCmd) sendCommand(p.onReleaseCmd);
       };
       b.addEventListener("pointerdown", (e) => {
@@ -443,6 +563,8 @@ ${swBlock}
         down = true;
         b.classList.add("pressed");
         if (p.onPressCmd) sendCommand(p.onPressCmd);
+        fireWidgetRules(w.id, "press", 1);
+        startHoldRules(w.id, 1);
       });
       b.addEventListener("pointerup", () => {
         up();
@@ -477,6 +599,7 @@ ${swBlock}
         pill.style.background = p.state ? (w.color || "#10b981") : "#475569";
         const cmd = p.state ? p.onCmd : p.offCmd;
         if (cmd) sendCommand(cmd);
+        fireWidgetRules(w.id, "change", p.state ? 1 : 0);
       });
       card.appendChild(lbl);
       card.appendChild(pill);
@@ -512,6 +635,7 @@ ${swBlock}
         p.value = Number(rng.value);
         valEl.textContent = rng.value;
         sendCommand((p.key || "VAL") + ":" + p.value);
+        fireWidgetRules(w.id, "change", p.value);
       });
       card.appendChild(top);
       card.appendChild(rng);
@@ -538,13 +662,18 @@ ${swBlock}
           if (!down) return;
           down = false;
           b.classList.remove("pressed");
+          stopHoldRules(w.id);
+          fireWidgetRules(w.id, "release", p.stopCmd || "STOP");
           if (!d.stop && p.sendStopOnRelease && p.stopCmd) sendCommand(p.stopCmd);
         };
         b.addEventListener("pointerdown", (e) => {
           e.preventDefault();
           down = true;
           b.classList.add("pressed");
+          const dv = p[d.key] || d.key;
           if (p[d.key]) sendCommand(p[d.key]);
+          fireWidgetRules(w.id, "press", dv);
+          startHoldRules(w.id, dv);
         });
         b.addEventListener("pointerup", up);
         b.addEventListener("pointerleave", up);
@@ -626,6 +755,7 @@ ${swBlock}
       });
     });
     if (dirty) renderWidgets();
+    fireBleRules(line);
   }
 
   function setConnUi(connected, label) {
